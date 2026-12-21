@@ -1,0 +1,14 @@
+# Cargo and local releases
+/target/
+/dist/
+/archive/
+
+# Unpacked portable builds and quarantined files
+/*.exe
+/*.zip
+/*-portable/
+*.disabled
+
+# Windows Explorer
+Thumbs.db
+Desktop.ini

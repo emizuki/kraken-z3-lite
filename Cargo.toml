@@ -1,0 +1,49 @@
+[package]
+name = "kraken-lite"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "KrakenLite"
+path = "src/main.rs"
+
+# Keep the default build isolated from display drivers and the cooler.
+# These paths require separate testing on a dedicated machine.
+[features]
+default = []
+experimental-lcd = []
+experimental-nvml = []
+
+[dependencies]
+crc32fast = "1"
+gif = "0.14.2"
+hidapi = { version = "2.6.7", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+image-webp = "0.2.5"
+libloading = "0.9"
+nusb = "0.2.9"
+# Rune's lite text backend reports a zero caret offset, preventing single-line URL scrolling.
+rune = { git = "https://github.com/anomalyco/rune", rev = "5829e585e00e5fc57e385350ac45af458e11abe5", default-features = false, features = ["cpu-boot", "text-full", "text-edit", "direct-dx12", "desktop-shell"] }
+rune-image = { git = "https://github.com/anomalyco/rune", rev = "5829e585e00e5fc57e385350ac45af458e11abe5", default-features = false, features = ["runtime"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
+ttf-parser = { version = "0.25", default-features = false, features = ["std"] }
+url = "2.5"
+windows = { version = "0.62", features = [
+    "Media_Control", "Storage_Streams", "Win32_System_WinRT",
+] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation", "Win32_Networking_WinHttp", "Win32_System_LibraryLoader",
+    "Win32_System_Memory", "Win32_System_Power", "Win32_System_Registry", "Win32_System_SystemInformation",
+    "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+strip = "symbols"
