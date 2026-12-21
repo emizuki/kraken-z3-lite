@@ -129,7 +129,12 @@ impl<'a> Canvas<'a> {
             std::fs::read(std::path::Path::new(&root).join("Fonts/segoeuib.ttf"))
                 .unwrap_or_default()
         });
-        let font = Face::parse(&FONT, 0).map_err(|_| "Segoe UI Bold is unavailable.")?;
+        let font = if mode == Mode::Stock {
+            Face::parse(include_bytes!("../assets/KrakenDisplay.otf"), 0)
+                .map_err(|_| "Invalid embedded LCD typeface.")?
+        } else {
+            Face::parse(&FONT, 0).map_err(|_| "Segoe UI Bold is unavailable.")?
+        };
         let mut pixels = Pixmap::new(SIZE, SIZE).unwrap();
         if style.gradient {
             let colors = [style.background, style.bottom];
@@ -222,8 +227,7 @@ impl<'a> Canvas<'a> {
         self.pixels
             .stroke_path(path, paint, &pen, Transform::identity(), None);
     }
-    /// Fit the actual ink bounds, not em box metrics: numbers and labels stay visually centered.
-    fn label(&mut self, text: &str, x: f32, y: f32, height: f32, max_width: f32, rgb: u32) -> f32 {
+    fn glyphs(&self, text: &str) -> Glyphs {
         let mut g = Glyphs {
             paths: PathBuilder::new(),
             x: 0.,
@@ -234,8 +238,12 @@ impl<'a> Canvas<'a> {
                 g.x += self.font.glyph_hor_advance(id).unwrap_or(0) as f32;
             }
         }
-        let Some(path) = g.paths.finish() else {
-            return 0.;
+        g
+    }
+    /// Fit the visible ink, not the font's em box.
+    fn label(&mut self, text: &str, x: f32, y: f32, height: f32, max_width: f32, rgb: u32) {
+        let Some(path) = self.glyphs(text).paths.finish() else {
+            return;
         };
         let b = path.bounds();
         let s = (height / b.height()).min(max_width / b.width());
@@ -252,7 +260,6 @@ impl<'a> Canvas<'a> {
         }
         self.pixels
             .fill_path(&path, &brush(rgb), FillRule::Winding, tr, None);
-        b.width() * s
     }
     fn logo(&mut self, y: f32) {
         if self.style.logo {
@@ -339,7 +346,7 @@ impl<'a> Canvas<'a> {
         // Leave a small black gap on both sides of the moving marker.
         const START: f32 = 0.625;
         const END: f32 = 1.375;
-        const GAP: f32 = 0.048;
+        const GAP: f32 = 18. / 360.;
         let paint = horizontal(colors);
         let mut segment = |a: f32, b: f32| {
             if b > a {
@@ -351,83 +358,136 @@ impl<'a> Canvas<'a> {
             segment(START, at - GAP);
             segment(at + GAP, END);
             let (x, y) = polar(at, 144.);
-            self.disc(x, y, 15.5, blend(colors[0], colors[1], x / SIZE as f32));
+            self.disc(x, y, 16., blend(colors[0], colors[1], x / SIZE as f32));
         } else {
             segment(START, END);
         }
     }
+    fn stock_reading(&mut self, face: StockFace, x: f32, number: &str, suffix: &str) {
+        // KrakenDisplay figures use a 600 x 760 grid. Center the cells, not the ink:
+        // a narrow 1 must not move its neighbor or the degree sign between samples.
+        const CAP: f32 = 760.;
+        let (y, height, half_width, raise) = match face {
+            StockFace::Dual => (146., 38., 50., 2.),
+            StockFace::Liquid => (165., 90., 120., 9.),
+            StockFace::Radial | StockFace::Full => (153., 76., 116., 1.),
+        };
+        let (unit_w, unit_h) = match suffix {
+            "°" => (16., 16.),
+            "°F" => (27., 20.),
+            "%" => (21., 20.),
+            _ => (0., 0.),
+        };
+        let unit_scale = height / 76.;
+        let reserved = if suffix.is_empty() {
+            0.
+        } else {
+            (unit_w + 3.) * unit_scale
+        };
+        let digits = self.glyphs(number);
+        let half = digits.x * 0.5;
+        let scale = f32::min(height / CAP, (half_width - reserved) / half);
+        let tr = Transform::from_row(
+            scale,
+            0.,
+            0.,
+            -scale,
+            x - half * scale,
+            y + CAP * scale * 0.5,
+        );
+        self.pixels.fill_path(
+            &digits.paths.finish().unwrap(),
+            &brush(0xffffff),
+            FillRule::Winding,
+            tr,
+            None,
+        );
+        if !suffix.is_empty() {
+            self.label(
+                suffix,
+                x + half * scale + (3. + unit_w * 0.5) * unit_scale,
+                y - CAP * scale * 0.5 - raise + unit_h * unit_scale * 0.5,
+                unit_h * unit_scale,
+                unit_w * unit_scale,
+                0xffffff,
+            );
+        }
+    }
     fn stock(&mut self, page: &Page, readings: &Readings) {
         const WHITE: u32 = 0xffffff;
+        // Dedicated NZXT wordmark outline, not four letters in the UI font.
+        const WORDMARK: &str = "\u{e000}";
         let stock = &page.stock;
         let dual = stock.face == StockFace::Dual;
-        let liquid = stock.face == StockFace::Liquid;
-        if dual || liquid {
-            let (radius, width, rgb) = if dual {
-                (144., 32., 0x202020)
-            } else {
-                (149., 21., WHITE)
-            };
-            let ring = PathBuilder::from_circle(160., 160., radius).unwrap();
-            self.stroke_ring(&ring, &brush(rgb), width);
+        if stock.face == StockFace::Liquid {
+            let ring = PathBuilder::from_circle(160., 160., 149.5).unwrap();
+            self.stroke_ring(&ring, &brush(WHITE), 21.);
         }
-        self.label("NZXT", 160., if dual { 90. } else { 85. }, 18., 75., WHITE);
+        self.label(
+            WORDMARK,
+            160.,
+            if dual { 89. } else { 78.5 },
+            18.4,
+            72.,
+            WHITE,
+        );
         for (i, &m) in page.metrics().iter().enumerate() {
             let (name, unit, max) = metric_info(m);
             let raw = readings.value(m);
-            let ratio = raw.map(|v| (v / max).clamp(0., 1.));
+            // CAM maps all temperature indicators to 0–100 °C, including coolant.
+            let limit = if unit == "°C" { 100. } else { max };
+            let ratio = raw.map(|v| (v / limit).clamp(0., 1.));
             if stock.face == StockFace::Radial {
                 self.radial_fill(stock.colors, ratio);
             } else if dual
                 && let Some(r) = ratio
                 && r > 0.
             {
-                let length = r * 0.5;
+                // Two 144° sweeps centered on 9 and 3 o'clock, with black between them.
+                let length = r * 0.4;
                 let midpoint = [0.75, 0.25][i];
                 let path = Self::arc_path(midpoint - length / 2., length, 144.);
                 self.stroke_ring(&path, &brush(stock.colors[i]), 32.);
             }
 
-            let fahrenheit = unit == "°C" && stock.fahrenheit;
-            let number = match raw {
-                Some(v) if fahrenheit => format!("{:.0}", v * 1.8 + 32.),
-                Some(v) => format!("{v:.0}"),
-                None => "—".into(),
-            };
-            let (x, y, height, max_width) = if dual {
-                ([106., 214.][i], 147., 39., 76.)
+            let x = if dual { [106., 214.][i] } else { 160. };
+            if let Some(value) = raw {
+                let (value, suffix) = match unit {
+                    "°C" if stock.fahrenheit => (value * 1.8 + 32., "°F"),
+                    "°C" => (value, "°"),
+                    "%" => (value, "%"),
+                    _ => (value, ""),
+                };
+                self.stock_reading(stock.face, x, &format!("{value:.0}"), suffix);
             } else {
-                (160., 153., if liquid { 88. } else { 79. }, 157.)
-            };
-            let width = self.label(&number, x, y, height, max_width, WHITE);
-            let suffix = match unit {
-                "°C" if fahrenheit => "°F",
-                "°C" => "°",
-                "%" => "%",
-                _ => "",
-            };
-            if raw.is_some() && !suffix.is_empty() {
-                let size = if dual { 10. } else { 17. };
-                self.label(
-                    suffix,
-                    x + width / 2. + size * 0.94,
-                    y - height * 0.39,
-                    size,
-                    size * 1.6,
-                    WHITE,
-                );
+                self.stock_reading(stock.face, x, "—", "");
             }
             let caption = match m {
                 Metric::Liquid => "Liquid",
                 Metric::CpuClock => "CPU MHz",
                 Metric::GpuClock => "GPU MHz",
-                Metric::Pump => "Pump RPM",
-                Metric::Fan => "Fan RPM",
+                Metric::Pump => "PUMP RPM",
+                Metric::Fan => "FAN RPM",
                 _ => name,
             };
-            if dual {
-                self.label(caption, x, 201., 21., 96., stock.colors[i]);
-            } else {
-                self.label(caption, x, 228., 22., 164., WHITE);
+            match stock.face {
+                StockFace::Liquid => self.label(caption, x, 242., 21., 96., WHITE),
+                StockFace::Dual => {
+                    let (y, h) = if m == Metric::Liquid {
+                        (202., 28.)
+                    } else {
+                        (200., 23.)
+                    };
+                    self.label(caption, x, y, h, 96., stock.colors[i]);
+                }
+                StockFace::Radial | StockFace::Full => {
+                    let (y, h) = if m == Metric::Liquid {
+                        (237., 29.)
+                    } else {
+                        (234., 22.)
+                    };
+                    self.label(caption, x, y, h, 164., WHITE);
+                }
             }
         }
     }
@@ -648,8 +708,9 @@ mod tests {
         page.stock.face = StockFace::Dual;
         readings.pc.gpu_temp = Some(55.);
         let (dual, _) = draw(&page, &readings, 0).unwrap();
-        assert_eq!(pixel(&dual, 16, 160), [32; 3]);
+        assert_eq!(pixel(&dual, 16, 160), [0; 3]);
         assert!(pixel(&dual, 304, 160)[0] > 100);
+        assert_eq!(pixel(&dual, 160, 16), [0; 3]);
 
         page.stock.face = StockFace::Liquid;
         assert!(readings.missing(&page).is_some());
@@ -662,6 +723,69 @@ mod tests {
         assert_eq!(pixel(&liquid, 160, 309), [255; 3]);
         page.stock.fahrenheit = true;
         assert_ne!(liquid, draw(&page, &readings, 0).unwrap().0);
+    }
+    #[test]
+    fn stock_coolant_marker_tracks_celsius_even_when_showing_fahrenheit() {
+        let mut page = Page {
+            mode: Mode::Stock,
+            ..Page::default()
+        };
+        page.stock.metrics[0] = Metric::Liquid;
+        let readings = Readings {
+            cooler: Some(Status {
+                liquid: 28.,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (celsius, _) = draw(&page, &readings, 0).unwrap();
+        page.stock.fahrenheit = true;
+        let (fahrenheit, _) = draw(&page, &readings, 0).unwrap();
+        // At 28 °C the marker is near 10 o'clock, with black gaps on both sides.
+        for image in [&celsius, &fahrenheit] {
+            for (degrees, lit) in [(-68.5_f32, false), (-59.4, true), (-50.5, false)] {
+                let (x, y) = polar(degrees / 360., 144.);
+                let p = (y as usize * SIZE as usize + x as usize) * 4;
+                assert_eq!(image[p + 2] != 0, lit);
+            }
+        }
+        assert_ne!(celsius, fahrenheit);
+    }
+    #[test]
+    fn stock_dual_does_not_merge_wide_readings_or_labels() {
+        let mut page = Page {
+            mode: Mode::Stock,
+            ..Page::default()
+        };
+        page.stock.face = StockFace::Dual;
+        page.stock.fahrenheit = true;
+        let mut readings = Readings::default();
+        readings.pc.cpu_temp = Some(100.);
+        readings.pc.gpu_load = Some(100.);
+        readings.pc.cpu_mhz = Some(5240.);
+        readings.cooler = Some(Status {
+            pump: 2700,
+            ..Default::default()
+        });
+        for metrics in [
+            [Metric::CpuTemp, Metric::GpuLoad],
+            [Metric::CpuClock, Metric::Pump],
+        ] {
+            page.stock.metrics = metrics;
+            let (frame, _) = draw(&page, &readings, 0).unwrap();
+            let lit = |x: usize, y: usize| {
+                let p = (y * SIZE as usize + x) * 4;
+                frame[p..p + 3] != [0; 3]
+            };
+            for y in 110..220 {
+                assert!((156..164).all(|x| !lit(x, y)));
+            }
+            for x in [57, 165] {
+                for y in [130, 190] {
+                    assert!((y..y + 20).any(|j| (x..x + 98).any(|i| lit(i, j))));
+                }
+            }
+        }
     }
     #[test]
     fn missing_sensor_is_not_a_real_zero() {
